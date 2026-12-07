@@ -1,2 +1,6 @@
 /build/
 /build-*/
+
+/debug/
+/参考.wvproj
+/.idea

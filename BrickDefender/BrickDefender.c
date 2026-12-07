@@ -4,46 +4,50 @@
 
 #include "BrickDefender.h"
 #include "ch32m030.h"
-#include "systick.h"
+#include "BSP_Clock.h"
 
+// ============================================================================
+// 上电防变砖检查，负责采样 PA11 并在按键按下时保留调试入口。
+// ============================================================================
+// 1. 配置 PA11 上拉输入，每 1 ms 采样一次，共观察 100 ms。
+// 2. 任意一次采样为低则驻留，否则等满总启动延时后返回。
+// 必须在 1 ms 时基及全局中断启动后调用，全程不接管 PA2/PA3。
 void BrickDefender(void)
 {
-    const uint32_t start = g_systick_2ms;
-    const uint32_t delay_ticks =
-        (BRICKDEFENDER_DELAY_MS + SYSTICK_PERIOD_MS - 1u) / SYSTICK_PERIOD_MS;
-    uint32_t last_sample = start;
-    uint32_t key_low_seen = 0;
+    // 所有节拍均为毫秒；起始时间用于将检测窗口计入总启动延时。
+    const uint32_t start = BSP_GetTick1ms();
+    uint32_t lastSample = start;
+    uint8_t keyLowSeen = 0U;
 
-    /* Configure PA11 only: enable GPIOA, select pull-up, input CNF=10/MODE=00. */
+    // 1. 配置 PA11 上拉输入，每 1 ms 采样一次，共观察 100 ms。
     RCC->PB2PCENR |= (1u << 2);
     (void)RCC->PB2PCENR;
     GPIOA->BSHR = (1u << 11);
     GPIOA->CFGHR = (GPIOA->CFGHR & ~(0xFu << 12)) | (0x8u << 12);
 
-    /* Take one fresh sample per 2 ms tick, for a 100 ms power-on window. */
     for(uint32_t sample = 0; sample < BRICKDEFENDER_KEY_SAMPLES; ++sample)
     {
-        while((uint32_t)(g_systick_2ms - last_sample) < 1u)
+        while((uint32_t)(BSP_GetTick1ms() - lastSample) < 1u)
         {
         }
-        last_sample = g_systick_2ms;
+        lastSample = BSP_GetTick1ms();
 
         if((GPIOA->INDR & (1u << 11)) == 0)
         {
-            key_low_seen = 1;
+            keyLowSeen = 1U;
         }
     }
 
-    /* Latch any low sample until reset; never reach main or reclaim CC pins. */
-    if(key_low_seen != 0)
+    // 2. 任意一次采样为低则驻留，否则等满总启动延时后返回。
+    if(keyLowSeen != 0U)
     {
         while(1)
         {
         }
     }
 
-    /* The 100 ms sampling window is included in the total 2000 ms delay. */
-    while((uint32_t)(g_systick_2ms - start) < delay_ticks)
+    // 默认总延时为 300 ms，其中已经包含前面的 100 ms 按键检测。
+    while((uint32_t)(BSP_GetTick1ms() - start) < BRICKDEFENDER_DELAY_MS)
     {
     }
 }

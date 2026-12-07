@@ -10,7 +10,8 @@
 #define BRICKDEFENDER_DELAY_MS 300u
 #endif
 
-#define BRICKDEFENDER_KEY_SAMPLES 50u
+// 每 1 ms 采样一次，保持 100 ms 上电按键检测窗口。
+#define BRICKDEFENDER_KEY_SAMPLES 100u
 
 
 

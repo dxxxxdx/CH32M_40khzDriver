@@ -194,8 +194,18 @@ handle_reset:
   	ori t0, t0, 3
 	csrw mtvec, t0
 
-  	jal  SystemInit
-	jal  SysTick_2ms_Init
+
+
+
+	jal  BSP_Clock_Init
+	jal  BSP_SysTick_Init
+
+
+
+
+    /* 使能全局中断，为上电检查提供 1 ms 时基。 */
+	li t0, 0x88
+	csrs 0x800, t0
 	jal  BrickDefender
 	la t0, main
 	csrw mepc, t0

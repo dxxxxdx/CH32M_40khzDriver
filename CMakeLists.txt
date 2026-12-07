@@ -29,13 +29,25 @@ file(GLOB PERIPHERAL_SOURCES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/Peripheral/src/*.c")
 
 add_executable(${PROJECT_NAME}
+    main.c
     Startup/startup_ch32m030.S
     Core/core_riscv.c
-    Debug/debug.c
-    ${USER_SOURCES}
+        ${USER_SOURCES}
     ${PERIPHERAL_SOURCES}
+    BSP/BSP_Clock.c
+    BSP/BSP_UART.c
+    BSP/BSP_GateDriver.c
+    BSP/BSP_AnalogDevice/BSP_OPA.c
+    BSP/BSP_AnalogDevice/BSP_SourceVoltageDetect.c
+    BSP/BSP_PD.c
+    log/log.c
+    log/log_ch32.c
     BrickDefender/BrickDefender.c
     BrickDefender/BrickDefender.h
+    BSP/BSP_Init.c
+    BSP/BSP_Init.h
+        BSP/BSP_AnalogDevice/BSP_CurrentDetect.c
+        BSP/BSP_AnalogDevice/BSP_CurrentDetect.h
 )
 set_target_properties(${PROJECT_NAME} PROPERTIES
     SUFFIX ".elf"
@@ -48,12 +60,15 @@ target_include_directories(${PROJECT_NAME} PRIVATE
     Core
     Debug
     User
+    BSP
+    log
     BrickDefender
     Peripheral/inc
     Startup
 )
 target_compile_options(${PROJECT_NAME} PRIVATE
     ${CH32M_ARCH_FLAGS}
+    -Og
     -g
     -gdwarf-4
     -ffunction-sections

@@ -52,9 +52,9 @@ void SystemInit(void)
     /* Flash 0 wait state */
     FLASH->ACTLR = (uint32_t)FLASH_ACTLR_LATENCY_0;
 
-    /* ISINK calibration value */
-    ISINK_ADJ = *(uint32_t *)CFG0_ISINK_ADJ;
-    EXTEN->EXTEN_CTLR2 = ISINK_ADJ;
+    // /* ISINK calibration value */
+    // ISINK_ADJ = *(uint32_t *)CFG0_ISINK_ADJ;
+    // EXTEN->EXTEN_CTLR2 = ISINK_ADJ;
 
     SetSysClock();
 }
