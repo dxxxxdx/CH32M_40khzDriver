@@ -8,10 +8,16 @@
 // R10 = 47 kΩ、R9 = 4.7 kΩ，PB4 电压为电源电压的 1/11。
 #define BSP_SOURCE_VOLTAGE_DIVIDER 11U
 #define BSP_SOURCE_VOLTAGE_ADC_MAX 4095U
-// 相对本次 PD 实际选定电压的允许偏差，上下限均为 25%。
-#define BSP_SOURCE_VOLTAGE_TOLERANCE_PERCENT 25U
+// 相对本次PD最终选定档位的过压、欠压允许偏差，分别配置，默认均为25%。
+// 20 V档默认保护窗口15～25 V；9 V档6.75～11.25 V；5 V档3.75～6.25 V。
+#define BSP_SOURCE_VOLTAGE_OVERVOLTAGE_PERCENT 25U
+#define BSP_SOURCE_VOLTAGE_UNDERVOLTAGE_PERCENT 25U
 // 未捕获有效故障电压时的返回值；0 mV 本身可能是有效的欠压读数。
 #define BSP_SOURCE_VOLTAGE_INVALID_MV UINT32_MAX
+
+#if BSP_SOURCE_VOLTAGE_UNDERVOLTAGE_PERCENT >= 100U || BSP_SOURCE_VOLTAGE_OVERVOLTAGE_PERCENT > 100U
+#error "Source voltage watchdog tolerances must define a positive, bounded window"
+#endif
 
 // ============================================================================
 // 电源电压检测初始化，负责配置 PB4/ADC IN17 并完成 ADC 自校准。
@@ -65,9 +71,9 @@ static inline void BSP_SourceVoltageDetect_Init(void)
 }
 
 // ============================================================================
-// 电源电压看门狗初始化，负责按 PD 目标电压配置 ±25% 窗口并启动连续监测。
+// 电源电压看门狗初始化，负责按PD最终目标及独立的过压、欠压偏差配置连续保护。
 // ============================================================================
-// 必须先完成电压 ADC 初始化和 BSP_PD_Init_Block，PD 目标必须是已确认稳定的 5～20 V。
+// 必须先完成电压ADC初始化和BSP_PD_Init_Block；全部档位失败时仍按5 V目标保护，栅极保持关闭。
 // 仅监视 IN17 原始转换值；越界产生中断，不启用 ADC 看门狗复位。
 // 越界后锁存故障并停止重复的看门狗中断，ADC 继续转换；仅上电初始化时清除故障。
 // 后续 PWM 初始化必须配置安全关断电平、关闭 AOE，输出使能前必须检查故障状态。
@@ -76,7 +82,7 @@ void BSP_SourceVoltageWatchdog_Init(void);
 // ============================================================================
 // 电源电压故障读取，负责返回看门狗中断锁存的越界状态。
 // ============================================================================
-// 返回 0 表示尚未发生越界，返回 1 表示曾偏离 PD 目标电压 ±25%；读取不会清除故障。
+// 返回0表示尚未越界，返回1表示曾超出配置窗口；读取不会清除故障。
 uint8_t BSP_GetSourceVoltageFault(void);
 
 // ============================================================================

@@ -3,14 +3,55 @@
 
 #include <stdint.h>
 
+// ARR、CCR 为运行期配置的上电初值；死区固定，仅在初始化时装载。
+#define BSP_GATE_DRIVER_DEFAULT_ARR 1799U
+#define BSP_GATE_DRIVER_DEFAULT_CCR 900U
+#define BSP_GATE_DRIVER_DEAD_TIME_NS 800U
+
+#define BSP_GATE_DRIVER_COMMIT_OK 0U
+#define BSP_GATE_DRIVER_COMMIT_INVALID_CONFIG 1U
+
+// 本驱动持有待提交配置，主循环改写 arr、ccr 后调用 Commit；保护中断不访问此配置。
+// 修改内存不会立即改变输出，只有初始化或成功提交后才交给硬件。
+typedef struct
+{
+    // 待提交的 TIM1 ARR 值，一个周期为 arr+1 拍，主循环负责更新。
+    uint16_t arr;
+    // 待提交的比较值，两路 CCR 使用同一数值；由调用方设定，不自动按 ARR 折半。
+    uint16_t ccr;
+} BSP_GateDriverConfig;
+
+#define BSP_GATE_DRIVER_CONFIG_INITIALIZER \
+    { \
+        .arr = BSP_GATE_DRIVER_DEFAULT_ARR, \
+        .ccr = BSP_GATE_DRIVER_DEFAULT_CCR, \
+    }
+
+// 由 BSP_GateDriver.c 使用上述初始化器静态定义，默认 ARR=1799、CCR=900。
+extern BSP_GateDriverConfig g_GateDriverConfig;
+
 // ============================================================================
-// 全桥栅极预驱初始化，负责配置本板使用的半桥 1、2。
+// 全桥栅极驱动初始化，负责准备半桥 1、2 及独占的 TIM1 互补 PWM。
 // ============================================================================
-// 1. 配置左桥 PB10/LO1、PB11/HO1 和右桥 PB12/LO2、PB13/HO2。
-// 2. 配置栅极预驱所需的供电及控制通路，保持高低侧输出全部关闭。
-// 半桥 0 仅引出至 H3，本初始化应当保持其输出关闭。
-// 本函数仅负责初始化；输出启动必须在电源电压检查及电流检测初始化完成后进行。
+// 1. 配置左桥 PB10/LO1/CH2N、PB11/HO1/CH2 及右桥 PB12/LO2/CH3N、PB13/HO2/CH3。
+// 2. 保持预驱 5 V 供电档，配置 TIM1：72 MHz、PSC=0、CKD=DIV1、边沿对齐向上计数。
+// 3. 读取 g_GateDriverConfig 的 ARR、CCR，左右桥逻辑反相，每个桥臂上下管互补。
+// 4. 开启 ARR、两路 CCR 的预装载，装载初值并启动计数；MOE/AOE 保持关闭，门极空闲电平为低。
+// 默认配置对应 40 kHz、死区前 50% 占空比；死区由 BSP_GATE_DRIVER_DEAD_TIME_NS 固定装载。
+// 800 ns 目标死区取 58 拍，实际约 805.56 ns，DTG=0x3A；运行期不改死区。
+// 上电仅调用一次，必须先完成系统时钟、电源检查及电流检测初始化，并保证配置有效。
+// 半桥 0 保持输出关闭；初始化不会使能全桥输出。
 void BSP_GateDriver_Init(void);
+
+// ============================================================================
+// 全桥时序提交，负责将内存中的 ARR 和 CCR 作为一组配置交给 TIM1。
+// ============================================================================
+// 1. 读取 arr、ccr 快照，检查 0<ccr<=arr，且 ccr、arr+1-ccr 均大于固定死区计数。
+// 2. 用 UDIS 保护 ARR 和两路 CCR 的预装载写入，两个比较寄存器均使用本次 ccr。
+// 3. 下一次自然更新事件统一装载；不等待实际生效，不强制 UG 重置当前周期。
+// 返回 COMMIT_OK 表示预装载已提交；COMMIT_INVALID_CONFIG 表示未修改硬件，保留待提交值。
+// 必须先完成初始化，仅由主循环串行调用；不改死区、不改变输出使能、不清除保护故障。
+uint8_t BSP_GateDriver_Commit(void);
 
 // ============================================================================
 // 全桥故障刹车，负责关闭 TIM1 的 PWM 输出并禁止自动恢复。
@@ -29,8 +70,11 @@ uint8_t BSP_GetGateDriverEnabled(void);
 // 全桥输出使能设置，负责同时控制半桥 1、2 的输出开关。
 // ============================================================================
 // enabled 仅允许为 0 或 1：0 关闭高低侧输出，1 允许既有 PWM 驱动输出。
-// 使能前必须完成电源电压检查、电流检测初始化及 PWM 时序配置。
-// 本接口仅控制输出使能，不负责启动 PWM 或清除硬件故障。
+// 使能前必须完成PD上电实测确认、电流检测初始化及PWM时序配置。
+// 使用已提交的硬件配置，不自动提交内存中的修改；保持 AOE 关闭。
+// PD最终5 V仍未确认，或存在锁存的电压、过流、采样故障时拒绝使能，可读取硬件使能结果。
+// 计数未启动、采样未就绪、当前均值已超限或存在待处理的电压看门狗标志时，也拒绝使能。
+// 本接口仅控制输出使能，不修改计数参数或清除硬件故障；仅由主循环调用。
 void BSP_SetGateDriverEnabled(uint8_t enabled);
 
 #endif // BSP_GATEDRIVER_H

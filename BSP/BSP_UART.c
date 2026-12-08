@@ -50,7 +50,8 @@ void BSP_UART_Init(void)
     DMA1_Channel6->PADDR = (uint32_t)&USART1->DATAR;
     DMA1_Channel6->MADDR = 0U;
     DMA1_Channel6->CNTR = 0U;
-    // 内存递增、外设地址固定、双端字节宽度、普通模式、低优先级，无中断。
+    // 内存递增、外设地址固定、双端字节宽度、普通模式，无中断。
+    // 整体赋值使 PL=00，固定最低优先级，仲裁时让位给电流采样的通道 2。
     DMA1_Channel6->CFGR = DMA_CFG6_DIR | DMA_CFG6_MINC;
 }
 
@@ -118,6 +119,31 @@ uint8_t BSP_UARTPoll_DMA(void)
     }
     if((DMA1_Channel6->CFGR & DMA_CFG6_EN) != 0U) return BSP_UART_DMA_BUSY;
     return BSP_UART_DMA_READY;
+}
+
+// ============================================================================
+// 终止异常串口接管，负责停止日志 DMA，允许直接阻塞打印异常现场。
+// ============================================================================
+// 1. 检查串口时钟及发送器使能，未准备好时不尝试初始化。
+// 2. 关闭串口 DMA 请求及通道 6，清除 DMA 标志；不访问可能正被主循环修改的日志对象。
+// 仅供不会返回主循环的终止异常调用，正常日志状态不再恢复。
+uint8_t BSP_UARTBeginFaultOutput(void)
+{
+    // 1. 先查时钟，再访问串口寄存器，避免早期异常再次访问未准备好的外设。
+    if((RCC->PB2PCENR & RCC_UART1EN) == 0U ||
+       (USART1->CTLR1 & (UART_CTLR1_UE | UART_CTLR1_TE)) != (UART_CTLR1_UE | UART_CTLR1_TE))
+        return 0U;
+
+    // 2. 先停止外设请求，再停 DMA；只操作日志独占的通道 6。
+    USART1->CTLR3 &= (uint16_t)~UART_CTLR3_DMAT;
+    if((RCC->HBPCENR & RCC_DMA1EN) != 0U)
+    {
+        DMA1_Channel6->CFGR &= ~DMA_CFG6_EN;
+        (void)DMA1_Channel6->CFGR;
+        DMA1->INTFCR = DMA_CGIF6;
+    }
+    __asm volatile("fence rw, rw" ::: "memory");
+    return 1U;
 }
 
 // ============================================================================

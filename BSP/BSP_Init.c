@@ -15,6 +15,7 @@
 // 5. 分发给 BSP_OPA_Init 建立电流采样运放模拟通路。
 // 6. 分发给 BSP_SourceVoltageWatchdog_Init，按已锁定 PD 电压开启母线越界保护。
 // 7. 分发给 BSP_CurrentDetect_Init 设置标称零点并启动独立的电流采样。
+// 8. 分发给 BSP_GateDriver_Init 一起初始化栅极 IO 和 TIM1，保持全桥输出关闭。
 void BSP_Init(void)
 {
     // SystemInit 不清除 RCC 复位标志；先保存快照，再为下一次复位清除历史标志。
@@ -31,7 +32,7 @@ void BSP_Init(void)
     LOG("\r\n[BOOT] RCC_RSTSCKR=");
     LOG_HEX32(resetFlags);
     if((resetFlags & RCC_PORRSTF) != 0U) LOG(" power-on/power-down");
-    // 当前 HardFault_Handler 也调用软件复位，不能仅凭此标志认定为主动重启。
+    // 软件复位标志只表明复位方式，具体调用点需结合运行现场判断。
     if((resetFlags & RCC_SFTRSTF) != 0U) LOG(" software");
     if((resetFlags & RCC_PINRSTF) != 0U) LOG(" reset-pin");
     if((resetFlags & RCC_WWDGRSTF) != 0U) LOG(" watchdog");
@@ -55,4 +56,7 @@ void BSP_Init(void)
 
     // 7. 分发给 BSP_CurrentDetect_Init 设置标称零点并启动独立的电流采样。
     BSP_CurrentDetect_Init();
+
+    // 8. 保护采样建立后再准备预驱及 PWM；输出由显式使能接口打开。
+    BSP_GateDriver_Init();
 }

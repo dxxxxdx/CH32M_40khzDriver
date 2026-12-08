@@ -11,8 +11,9 @@
 // tSenderResponse 为 24～30 ms，tPSTransition 为 450～550 ms。
 #define PD_RESPONSE_WAIT_MS 27U
 #define PD_POWER_WAIT_MS 500U
-#define PD_VOLTAGE_WAIT_MS 5000U
 #define PD_MAX_CURRENT_10MA 300U
+#define PD_FIXED_VOLTAGE_COUNT 3U
+#define PD_SINK_REQUEST_WAIT_MS 100U
 #define PD_TX_OK 0U
 #define PD_TX_BUS_BUSY 1U
 #define PD_TX_PHY_TIMEOUT 2U
@@ -20,6 +21,14 @@
 #define PD_TX_PEER_RESET 4U
 // RM 的 ISINKEN 为 bit10；厂商 PWR_CTLR_ISINKEN 宏错误地使用 bit8。
 #define PD_ISINK_ENABLE (1U << 10)
+
+// Sink_Capabilities按电压递增排列；上电选择从末尾向前尝试，默认20 → 9 → 5 V。
+static const uint32_t sinkVoltages_mV[PD_FIXED_VOLTAGE_COUNT] =
+{
+    BSP_PD_DEFAULT_VOLTAGE * 1000U,
+    BSP_PD_FALLBACK_VOLTAGE * 1000U,
+    WANTED_VOLTAGE * 1000U
+};
 
 // USBPD DMA 只有地址低 12 位有效；链接脚本将本区限制在 SRAM 前 4 KiB。
 // 接收区覆盖硬件最大报文，避免异常长度先破坏内存再被软件丢弃。
@@ -84,7 +93,9 @@ typedef struct
     uint8_t requestActive;
     // 最近处理的控制消息类型，仅用于启动日志；0xFF 表示硬复位。
     uint8_t lastControl;
-    // 入口成功返回时锁定的电压，单位 mV；为 0 表示仍在上电协商。
+    // 上电实测是否确认稳定；全部档位失败时保持0，后续协议不能自动解除。
+    uint8_t startupReady;
+    // 入口返回时锁定的目标，单位 mV；全部失败仍为5 V，确认结果另由startupReady表示。
     uint32_t lockedVoltage_mV;
 } PDContext;
 
@@ -448,14 +459,10 @@ static void processMessages(void)
             case DEF_TYPE_GET_SNK_CAP:
             {
                 // 仅说明本板支持的固定输入电压，不设置双角色和 USB 数据能力。
-                uint32_t capabilities[2] = {(100U << 10) | PD_MAX_CURRENT_10MA, 0U};
-                uint8_t count = 1U;
-                if(WANTED_VOLTAGE != 5U)
-                {
-                    capabilities[1] = ((WANTED_VOLTAGE * 20U) << 10) | PD_MAX_CURRENT_10MA;
-                    count = 2U;
-                }
-                (void)sendMessage(DEF_TYPE_SNK_CAP, capabilities, count);
+                uint32_t capabilities[PD_FIXED_VOLTAGE_COUNT];
+                for(uint8_t index = 0U; index < PD_FIXED_VOLTAGE_COUNT; ++index)
+                    capabilities[index] = ((sinkVoltages_mV[index] / 50U) << 10) | PD_MAX_CURRENT_10MA;
+                (void)sendMessage(DEF_TYPE_SNK_CAP, capabilities, PD_FIXED_VOLTAGE_COUNT);
                 break;
             }
             case DEF_TYPE_SOFT_RESET:
@@ -498,6 +505,8 @@ static void pollStartup(void)
 // 任一步被拒绝、复位或超时均返回 0，不把发送成功误认为合同已经成立。
 static uint8_t negotiateVoltage(uint32_t target_mV)
 {
+    // 上一档的WAIT/Reject不属于本次尝试；未匹配PDO时也不能沿用旧失败标志。
+    pd.requestFailed = 0U;
     LOG("[PD] requesting ");
     LOG_U32(target_mV);
     LOG("mV\r\n");
@@ -532,6 +541,7 @@ static uint8_t negotiateVoltage(uint32_t target_mV)
             LOG_HEX8(USBPD1->STATUS);
             LOG_NL();
         }
+        pd.requestActive = 0U;
         return 0U;
     }
     // Request 已复制到静态发送区，记录原始 RDO 和电流，便于与抓包结果对照。
@@ -555,6 +565,7 @@ static uint8_t negotiateVoltage(uint32_t target_mV)
         if((uint32_t)(BSP_GetTick1ms() - start) >= PD_RESPONSE_WAIT_MS)
         {
             LOG("[PD] Accept timeout\r\n");
+            pd.requestActive = 0U;
             return 0U;
         }
     }
@@ -573,6 +584,7 @@ static uint8_t negotiateVoltage(uint32_t target_mV)
         if((uint32_t)(BSP_GetTick1ms() - start) >= PD_POWER_WAIT_MS)
         {
             LOG("[PD] PS_RDY timeout\r\n");
+            pd.requestActive = 0U;
             return 0U;
         }
     }
@@ -581,9 +593,9 @@ static uint8_t negotiateVoltage(uint32_t target_mV)
 }
 
 // ============================================================================
-// 母线电压确认，负责等待实测电压连续 20 ms 处于目标值 ±20% 内。
+// 母线电压确认，负责按宏等待实测电压连续稳定在目标窗口内。
 // ============================================================================
-// 最多等待 5 s，允许母线电容充放电；不修改电压、不启动栅极输出。
+// 等待上限由BSP_PD_VOLTAGE_WAIT_MS决定；不修改电压、不启动栅极输出。
 static uint8_t waitVoltage(uint32_t target_mV)
 {
     const uint32_t start = BSP_GetTick1ms();
@@ -591,10 +603,10 @@ static uint8_t waitVoltage(uint32_t target_mV)
     // 首次立即报告，随后每 250 ms 报告一次，避免每轮 ADC 采样都生成日志。
     uint32_t lastReport = start - 250U;
     uint32_t voltage = 0U;
-    while((uint32_t)(BSP_GetTick1ms() - start) < PD_VOLTAGE_WAIT_MS)
+    while((uint32_t)(BSP_GetTick1ms() - start) < BSP_PD_VOLTAGE_WAIT_MS)
     {
         pollStartup();
-        if(target_mV != 5000U && pd.powerReady == 0U)
+        if(target_mV != BSP_PD_DEFAULT_VOLTAGE * 1000U && pd.powerReady == 0U)
         {
             LOG("[PD] voltage check aborted by protocol reset\r\n");
             return 0U;
@@ -610,9 +622,10 @@ static uint8_t waitVoltage(uint32_t target_mV)
             LOG("mV\r\n");
             lastReport = now;
         }
-        if(voltage < target_mV * 80U / 100U || voltage > target_mV * 120U / 100U)
+        if(voltage < target_mV * (100U - BSP_PD_VOLTAGE_TOLERANCE_PERCENT) / 100U ||
+           voltage > target_mV * (100U + BSP_PD_VOLTAGE_TOLERANCE_PERCENT) / 100U)
             stableSince = now;
-        else if((uint32_t)(now - stableSince) >= 20U)
+        else if((uint32_t)(now - stableSince) >= BSP_PD_VOLTAGE_STABLE_MS)
         {
             LOG("[PD] VBUS stable at ");
             LOG_U32(voltage);
@@ -706,71 +719,86 @@ static void logSourceCapabilities(void)
 }
 
 // ============================================================================
-// 上电 PD 阻塞入口，负责能力发现、固定电压申请及最终的实测电压确认。
+// 电源能力等待，负责在有界时间内接收能力，必要时主动查询一次。
 // ============================================================================
-// 1. 配置 CC 和 PD PHY，在 2.5 s 内收集能力，必要时主动查询一次。
-// 2. 优先申请目标固定电压，缺少档位或失败时尝试 5 V。
-// 3. 确认母线电压后锁定目标并返回；无法确认 5 V 时驻留，不继续外设启动。
+// 上电发现及降档期间收到协议复位后共用；不无界等待，也不修改档位优先级。
+static void waitSourceCapabilities(void)
+{
+    const uint32_t start = BSP_GetTick1ms();
+    uint8_t queried = 0U;
+    while(pd.sourceCount == 0U && (uint32_t)(BSP_GetTick1ms() - start) < PD_SOURCE_WAIT_MS)
+    {
+        pollStartup();
+        if(queried == 0U && (uint32_t)(BSP_GetTick1ms() - start) >= 500U)
+        {
+            queried = 1U;
+            LOG("[PD] sending Get_Source_Cap\r\n");
+            (void)sendMessage(DEF_TYPE_GET_SRC_CAP, 0, 0U);
+        }
+    }
+    if(pd.sourceCount == 0U) LOG("[PD] Source_Capabilities timeout\r\n");
+}
+
+// ============================================================================
+// 上电 PD 阻塞入口，负责按20、9、5 V优先级请求并有界确认电压。
+// ============================================================================
+// 1. 配置CC和PD PHY，收集完整能力；协议复位导致能力失效时允许重新等待。
+// 2. 从高到低尝试固定档位，缺档、拒绝、超时或电压未稳定均继续下一档。
+// 3. 锁定最终目标并返回；全部失败时选择5 V保护目标，startupReady保持0，不停住主循环。
 void BSP_PD_Init_Block(void)
 {
-    // 1. 配置 CC 和 PD PHY，在 2.5 s 内收集能力，必要时主动查询一次。
+    // 1. 配置CC和PD PHY，在有界时间内收集能力。
+    pd.startupReady = 0U;
     LOG("[PD] discovering source capabilities\r\n");
     const uint8_t connected = hardwareInit();
-    if(connected != 0U)
-    {
-        const uint32_t start = BSP_GetTick1ms();
-        uint8_t queried = 0U;
-        while(pd.sourceCount == 0U && (uint32_t)(BSP_GetTick1ms() - start) < PD_SOURCE_WAIT_MS)
-        {
-            pollStartup();
-            if(queried == 0U && (uint32_t)(BSP_GetTick1ms() - start) >= 500U)
-            {
-                queried = 1U;
-                LOG("[PD] sending Get_Source_Cap\r\n");
-                (void)sendMessage(DEF_TYPE_GET_SRC_CAP, 0, 0U);
-            }
-        }
-        if(pd.sourceCount == 0U) LOG("[PD] Source_Capabilities timeout\r\n");
-    }
+    if(connected != 0U) waitSourceCapabilities();
     if(pd.sourceCount != 0U) logSourceCapabilities();
 
-    // 2. 优先申请目标固定电压，缺少档位或失败时尝试 5 V。
-    uint32_t selected_mV = 5000U;
+    // 2. 优先级与对外公布的固定能力共用同一数组，逆序尝试20 → 9 → 5 V。
+    uint32_t selected_mV = BSP_PD_DEFAULT_VOLTAGE * 1000U;
     uint8_t ready = 0U;
-    if(pd.sourceCount != 0U && negotiateVoltage(WANTED_VOLTAGE * 1000U) != 0U)
+    for(uint8_t remaining = PD_FIXED_VOLTAGE_COUNT; remaining != 0U; --remaining)
     {
-        if(waitVoltage(WANTED_VOLTAGE * 1000U) != 0U)
+        const uint32_t target_mV = sinkVoltages_mV[remaining - 1U];
+        pollStartup();
+        if(remaining != PD_FIXED_VOLTAGE_COUNT)
         {
-            selected_mV = WANTED_VOLTAGE * 1000U;
-            ready = 1U;
+            LOG("[PD] falling back to ");
+            LOG_U32(target_mV);
+            LOG("mV\r\n");
         }
-    }
-    if(ready == 0U)
-    {
-        LOG("[PD] falling back to 5V\r\n");
-        // 只有电源回复 WAIT 才等待 tSinkRequest；缺少目标 PDO 时必须立即申请 5 V。
-        // 无条件等待 100 ms 会错过 Source_Capabilities 后的 tSenderResponse 窗口。
-        if(pd.lastControl == DEF_TYPE_WAIT)
+        // 仅收到本次WAIT后才等待tSinkRequest；缺少某档PDO时立即尝试下一档。
+        if(pd.requestFailed != 0U && pd.lastControl == DEF_TYPE_WAIT)
         {
             const uint32_t waitStart = BSP_GetTick1ms();
-            while((uint32_t)(BSP_GetTick1ms() - waitStart) < 100U) pollStartup();
+            while((uint32_t)(BSP_GetTick1ms() - waitStart) < PD_SINK_REQUEST_WAIT_MS) pollStartup();
         }
-        if(pd.sourceCount != 0U) (void)negotiateVoltage(5000U);
-        // 普通 5 V 电源没有 PD 报文；仅在实测确实回到 5 V 范围后允许继续。
-        ready = waitVoltage(5000U);
+        // Hard/Soft Reset会清除能力表；重新接收后仍只尝试本轮剩余的较低档。
+        if(connected != 0U && pd.sourceCount == 0U && pd.requestFailed != 0U)
+            waitSourceCapabilities();
+        const uint8_t negotiated = (pd.sourceCount != 0U) ? negotiateVoltage(target_mV) : 0U;
+        // 普通5 V电源没有PD合同，或5 V请求失败但母线已回到默认电压，仍可通过实测确认。
+        if((negotiated != 0U || target_mV == BSP_PD_DEFAULT_VOLTAGE * 1000U) &&
+           waitVoltage(target_mV) != 0U)
+        {
+            selected_mV = target_mV;
+            ready = 1U;
+            break;
+        }
     }
 
-    // 3. 确认母线电压后锁定目标并返回；无法确认 5 V 时驻留，不继续外设启动。
+    // 3. 全部失败也返回；栅极使能必须检查startupReady，不能把尚未回落的高压误当成5 V。
     if(ready == 0U)
-    {
-        LOG("[PD] voltage invalid; startup stopped\r\n");
-        while(1) pollStartup();
-    }
+        LOG("[PD] 5V not confirmed; startup continues with gate disabled\r\n");
+    pd.requestActive = 0U;
+    pd.startupReady = ready;
     pd.lockedVoltage_mV = selected_mV;
     pd.requestPending = 0U;
     LOG("[PD] locked voltage=");
     LOG_U32(selected_mV);
-    LOG("mV, startup continues\r\n");
+    LOG("mV ready=");
+    LOG_U32(ready);
+    LOG(", startup continues\r\n");
     if(connected != 0U)
     {
         // SysTick 保持更高优先级，后台只维持同一电压的协议，不提供动态调压接口。
@@ -790,6 +818,14 @@ void BSP_PD_Init_Block(void)
 uint32_t BSP_GetPDTargetVoltage_mV(void)
 {
     return pd.lockedVoltage_mV;
+}
+
+// ============================================================================
+// PD上电确认状态读取，仅返回启动时的实测结果，不把后台收包当成供电正常。
+// ============================================================================
+uint8_t BSP_GetPDStartupReady(void)
+{
+    return pd.startupReady;
 }
 
 // ============================================================================

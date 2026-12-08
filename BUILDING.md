@@ -99,17 +99,21 @@ SysTick 由启动时基统一占用。原版 `Debug/debug.c` 中的 `Delay_Us()`
 
 ## 电源电压检测
 
-`BSP/BSP_SourceVoltageDetect.h` 直接提供初始化及读取实现，并由 `BSP_Init.h` 统一包含。`BSP_Init()` 调用一次 `BSP_SourceVoltageDetect_Init()`，将 PB4 配置为 VHV 分压监测及 ADC IN17；ADC 使用 HCLK/8、59.5 周期采样、单次软件触发，初始化期间完成 ADC 自校准，不启用 ADC 看门狗、DMA 或中断。
+`BSP/BSP_AnalogDevice/BSP_SourceVoltageDetect.h` 提供初始化、读取及保护接口，由 `BSP_Init.h` 统一包含。`BSP_Init()` 先调用 `BSP_SourceVoltageDetect_Init()`，将PB4配置为VHV分压监测及ADC IN17；ADC使用HCLK/8、59.5周期采样，初始化期间完成自校准。PD协商前按需软件触发，最终档位确定后由 `BSP_SourceVoltageWatchdog_Init()` 开启规则组连续采样及电压看门狗中断，不生成每次转换完成中断。
 
-需要读取时调用 `BSP_GetSourceVoltage_mV()`：同步完成一次新转换，按 `raw × 3300 × 11 / 4095` 四舍五入换算为母线毫伏值。结果使用 VDD33 标称 3.3 V，精度受实际参考电压与分压电阻误差影响，不缓存读数，也不需要 Service；调用方在主循环串行使用 ADC1。
+需要读取时调用 `BSP_GetSourceVoltage_mV()`：等待一次新转换，按 `raw × 3300 × 11 / 4095` 四舍五入换算为母线毫伏值。结果使用VDD33标称3.3 V，精度受实际参考电压与分压电阻误差影响，不缓存读数，也不需要Service；调用方在主循环串行读取IN17，不重配ADC1。
+
+过压、欠压偏差分别由 `BSP_SOURCE_VOLTAGE_OVERVOLTAGE_PERCENT` 和 `BSP_SOURCE_VOLTAGE_UNDERVOLTAGE_PERCENT` 配置，默认各25%，相对于PD最终选定档位计算。20 V对应15～25 V，9 V对应6.75～11.25 V，5 V对应3.75～6.25 V；初始化输出 `[VBUS] watchdog target=... low=... high=...`。上门限超出ADC可测范围时编译报错。越界后立即刹车并锁存故障，不复位MCU、不自动恢复输出。
 
 本配置要求用户选择字 `OV_CFG=1`，由 PWR 选择 PB4 功能，不选择硬件过压复位模式；初始化不修改 Flash 用户选择字。
 
 ## 上电 PD 固定电压协商
 
-`BSP_PD_Init_Block()` 在电压 ADC 初始化后调用。`BSP/BSP_PD.h` 中的 `WANTED_VOLTAGE` 为整数伏特，默认 `9U`。实现仅协商 PD2.0 SPR 固定 PDO：保存收到的全部原始能力对象，按电压值寻找目标固定档位，跳过 Battery、Variable 和 PPS/EPR APDO；请求电流取电源公布上限与 3 A 中较小者。
+`BSP_PD_Init_Block()` 在电压ADC初始化后调用。`BSP/BSP_PD.h` 中的 `WANTED_VOLTAGE=20U`、`BSP_PD_FALLBACK_VOLTAGE=9U`、`BSP_PD_DEFAULT_VOLTAGE=5U` 均为整数伏特，按20 → 9 → 5 V依次尝试。实现仅协商PD2.0 SPR固定PDO：保存收到的全部原始能力对象，按电压寻找目标档位，跳过Battery、Variable和PPS/EPR APDO；请求电流取电源公布上限与3 A中较小者。Sink_Capabilities与请求优先级共用同一档位表，对外按5、9、20 V递增公布。
 
-初始化最多用 500 ms 检测 CC 方向、2.5 s 等待能力列表，等待期间可主动查询一次能力。目标档位不存在或请求失败时尝试固定 5 V。必须收到对应的 Accept 和 PS_RDY，并由 ADC 确认母线连续 20 ms 位于目标值的 ±20% 内；电压稳定最多等待 5 s。普通无 PD 的电源也可在实测确认 5 V 后继续。若最终无法确认 5 V，则保留在启动函数中处理收包及日志，不继续运行后续初始化，不把超时当作供电正常。
+初始化最多用500 ms检测CC方向、2.5 s等待能力，期间可主动查询一次。缺档、Request发送失败、Reject/Wait、Accept或PS_RDY超时，以及实测电压未稳定，均继续较低档。收到WAIT时保留100 ms重试间隔；协议复位清除能力表时有界等待新能力，然后继续剩余低档。高档必须收到Accept、PS_RDY并通过实测确认；5 V允许无PD合同，只要实测稳定也可继续。
+
+上电确认参数独立配置：`BSP_PD_VOLTAGE_TOLERANCE_PERCENT=20U`、`BSP_PD_VOLTAGE_STABLE_MS=20U`、`BSP_PD_VOLTAGE_WAIT_MS=5000U`，即每档最多等待5 s，确认连续20 ms处于目标±20%窗口。最终5 V也无法确认时不halt：仍返回、继续外设初始化和主循环日志，目标按5 V交给看门狗，`BSP_GetPDStartupReady()` 保持0。栅极使能接口检查此标志并拒绝打开输出；后续PD报文不能自动解除启动失败状态。成功时该标志为1，`BSP_GetPDTargetVoltage_mV()` 返回最终选定档位。
 
 初始化后锁定已选电压，不提供动态调压或 PPS 接口。USBPD1 中断继续处理 GoodCRC、去重、软复位、Sink_Capabilities 以及拒绝角色交换；电源重新公布能力时仅重申已锁定的同一电压，不重新选择其他档位。电源自身 Hard Reset 或掉电仍可能使 VBUS 回到默认值，协议不能保证电源永远保持某个电压；重新插拔且改变 CC 方向需重新执行上电流程。
 
@@ -120,6 +124,16 @@ USBPD 使用自身的收发缓冲搬运，不占 DMA1 通道。原始接收区�
 主循环无需增加 PD Service。PD 中断优先级为 `0xC0`，必须低于 SysTick，允许已有 1 ms 时基继续运行；PD 短延时及超时读取现有 SysTick，不调用原厂 `Delay_Us()` / `Delay_Ms()`。启动日志仍只写日志缓冲，并在阻塞初始化中调用 `LogService()` 提交 UART DMA；PD 中断不调用日志服务或 ADC。
 
 PD 启动日志包含有效 CC 引脚、能力发现/查询、每个 PDO 的原始 HEX、固定档位的 mV/mA、Request RDO 和请求电流、GoodCRC/Accept/PS_RDY 结果、回退及超时原因。母线等待期间首次报告实测值，之后最多每 250 ms 报告一次，最后输出稳定值和锁定目标；所有格式化均在上电主循环上下文执行。
+
+## Tk扫频上位机
+
+工程内 `tools/power_monitor/power_monitor.py` 默认读取 `/dev/ttyACM0`、115200 baud。每次完整扫频将本轮重扫前的基准、±1/±2步电流与扫描结果配在同一张图中，自动保存PNG、CSV、JSON和串口原始日志。暂停只冻结显示，接收和存图继续；可查看历史、回放CuteCom日志。
+
+```bash
+python3 tools/power_monitor/power_monitor.py
+```
+
+依赖与使用方法见 [上位机说明](tools/power_monitor/README.md)。完整原因和曲线需要固件开启 `POWER_LOG_ANALYSIS=1`、`POWER_DEBUG_SCAN_ONLY=1`，当前默认已开启。不要同时使用其他程序读取同一串口。
 
 ## CLion 中调试
 

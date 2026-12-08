@@ -48,6 +48,15 @@ add_executable(${PROJECT_NAME}
     BSP/BSP_Init.h
         BSP/BSP_AnalogDevice/BSP_CurrentDetect.c
         BSP/BSP_AnalogDevice/BSP_CurrentDetect.h
+        PowerLocker/PowerLocker.c
+        PowerLocker/PowerLocker.h
+        BSP/BSP_FaultLog.c
+        PowerLocker/PowerList.c
+        PowerLocker/PowerList.h
+        PowerLocker/PowerManager.c
+        PowerLocker/PowerManager.h
+        PowerLocker/PowerFrame.c
+        PowerLocker/PowerManager_ch32.c
 )
 set_target_properties(${PROJECT_NAME} PROPERTIES
     SUFFIX ".elf"
@@ -79,7 +88,9 @@ target_compile_options(${PROJECT_NAME} PRIVATE
 )
 
 set(LINKER_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/Ld/Link.ld")
-set_property(TARGET ${PROJECT_NAME} APPEND PROPERTY LINK_DEPENDS "${LINKER_SCRIPT}")
+set(DISASSEMBLY_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/cmake/disassemble.cmake")
+set_property(TARGET ${PROJECT_NAME} APPEND PROPERTY LINK_DEPENDS
+    "${LINKER_SCRIPT}" "${DISASSEMBLY_SCRIPT}")
 target_link_options(${PROJECT_NAME} PRIVATE
     ${CH32M_ARCH_FLAGS}
     -nostartfiles
@@ -98,12 +109,18 @@ add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
     COMMAND "${CMAKE_OBJCOPY}" -O binary
         "$<TARGET_FILE:${PROJECT_NAME}>"
         "${CMAKE_CURRENT_BINARY_DIR}/${PROJECT_NAME}.bin"
+    COMMAND "${CMAKE_COMMAND}"
+        "-DOBJDUMP_EXECUTABLE:FILEPATH=${CMAKE_OBJDUMP}"
+        "-DELF_FILE:FILEPATH=$<TARGET_FILE:${PROJECT_NAME}>"
+        "-DASM_FILE:FILEPATH=${CMAKE_CURRENT_BINARY_DIR}/${PROJECT_NAME}.asm"
+        -P "${DISASSEMBLY_SCRIPT}"
     COMMAND "${CMAKE_SIZE}" "$<TARGET_FILE:${PROJECT_NAME}>"
     BYPRODUCTS
         "${CMAKE_CURRENT_BINARY_DIR}/${PROJECT_NAME}.hex"
         "${CMAKE_CURRENT_BINARY_DIR}/${PROJECT_NAME}.bin"
+        "${CMAKE_CURRENT_BINARY_DIR}/${PROJECT_NAME}.asm"
         "${CMAKE_CURRENT_BINARY_DIR}/${PROJECT_NAME}.map"
-    COMMENT "Generating HEX/BIN and reporting firmware size"
+    COMMENT "Generating HEX/BIN/ASM and reporting firmware size"
     VERBATIM
 )
 
